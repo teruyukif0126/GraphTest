@@ -22,8 +22,10 @@ CONVENTIONS = """\
 ## ファイル構成（必ず守る）
 - index.html  : ゲーム本体。ブラウザで直接開いて遊べること。logic.js を <script type="module"> で読み込む
 - logic.js    : 描画に依存しない純粋なゲームロジック（当たり判定、移動、スコア、難易度など）を ES module で export
-- logic.test.mjs : logic.js のテスト。Node の組み込み `node:test` と `node:assert` だけを使う
-外部ライブラリやビルド手順は使わない。テストは `node --test` で実行される。
+- logic.test.mjs : 基本ロジックのテスト。Node の組み込み `node:test` と `node:assert` だけを使う
+- tests/<機能id>.test.mjs : 機能ごとのテスト（同じく node:test のみ）
+- ロジックが大きくなったら、別の .js モジュールに分けてもよい（描画に依存しない部分はテストできる形に）
+外部ライブラリやビルド手順は使わない。テストは `node --test` で、全機能分がまとめて実行される。
 """
 
 
@@ -41,10 +43,12 @@ def plan(state, cfg):
 
 
 def spec(state, cfg):
-    # 今は企画書(brief.md)＋ファイル規約をそのまま仕様にする。後で Claude に詳細化させる予定
+    # 今は企画（機能の企画があればそれ、無ければ brief.md）＋ファイル規約をそのまま仕様にする。
+    # 後で Claude に詳細化させる予定
     _wait(cfg)
-    text = BRIEF.read_text(encoding="utf-8") + "\n" + CONVENTIONS
-    return {"spec": text, "log": ["仕様化: brief.md から仕様を作成"]}
+    brief = state.get("brief") or BRIEF.read_text(encoding="utf-8")
+    src = f"機能 {state['feature_id']} の企画" if state.get("feature_id") else "brief.md"
+    return {"spec": brief + "\n\n" + CONVENTIONS, "log": [f"仕様化: {src} から仕様を作成"]}
 
 
 def implement(state, cfg):
@@ -54,7 +58,8 @@ def implement(state, cfg):
         return {"log": [f"実装: {n}回目の実装（ダミー）"]}
 
     GAME_DIR.mkdir(exist_ok=True)
-    prompt = f"あなたはゲーム開発者です。カレントディレクトリにゲームを実装してください。\n\n{state.get('spec', '')}"
+    prompt = ("あなたはゲーム開発者です。カレントディレクトリのゲームに、下記の内容を実装してください。"
+              f"\n\n{state.get('spec', '')}")
     if state.get("test_output"):
         prompt += ("\n\n## 前回のテスト結果（失敗）\n以下を読んで原因を直してください。"
                    f"\n```\n{state['test_output']}\n```")

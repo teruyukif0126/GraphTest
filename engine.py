@@ -1,6 +1,11 @@
-"""graph.yaml から LangGraph を組み立て、実行し、実行状況を記録する。"""
+"""機能一覧（features.yaml）と工程（graph.yaml）から LangGraph を組み立てて実行する。
+
+親グラフ: 次に作れる機能を選ぶ → その機能について子グラフを実行 → また選ぶ …
+子グラフ: graph.yaml の工程（仕様化 → 実装 → テスト → レビュー）
+"""
 import json
 import operator
+import os
 import threading
 import time
 from pathlib import Path
@@ -13,21 +18,39 @@ import nodes as node_impl
 
 ROOT = Path(__file__).parent
 GRAPH_FILE = ROOT / "graph.yaml"
+FEATURES_FILE = ROOT / "features.yaml"
+BRIEF_FILE = ROOT / "brief.md"
 RUNS_DIR = ROOT / "runs"
+FEATURE_STATUS_FILE = RUNS_DIR / "features_status.json"
+
+# 機能の状態
+TODO, WORKING, DONE, GAVE_UP, WAITING = "未着手", "作成中", "完了", "断念", "待ち"
 
 
 class State(TypedDict, total=False):
+    """子グラフ（1機能を作る工程）の状態"""
     log: Annotated[list[str], operator.add]
     attempts: int
     route: str
+    feature_id: str
+    brief: str
     spec: str
     test_output: str
     cost: Annotated[float, operator.add]
 
 
+class ProjectState(TypedDict, total=False):
+    """親グラフ（プロジェクト全体）の状態"""
+    current: str
+    route: str
+    only: str                                   # 指定時はこの機能だけ作る
+    ran: Annotated[list[str], operator.add]     # 今回の実行で作った機能
+
+
 # ---- 実行状況（ビューアが読む） ----
 _lock = threading.Lock()
-STATUS = {"status": "idle", "current": None, "visits": {}, "events": [], "taken": []}
+STATUS = {"status": "idle", "current": None, "parent_current": None, "feature": None,
+          "visits": {}, "events": [], "taken": [], "cost": 0.0}
 
 
 def _update(**kw):
@@ -37,7 +60,7 @@ def _update(**kw):
 
 def _event(node, phase, msg=""):
     with _lock:
-        STATUS["events"].append({"t": time.strftime("%H:%M:%S"),
+        STATUS["events"].append({"t": time.strftime("%H:%M:%S"), "feature": STATUS.get("feature"),
                                  "node": node, "phase": phase, "msg": msg})
 
 
@@ -46,11 +69,47 @@ def status_snapshot():
         return json.loads(json.dumps(STATUS))
 
 
-# ---- 組み立て ----
+# ---- 定義と機能の状態の読み書き ----
 def load_def():
-    return yaml.safe_load(GRAPH_FILE.read_text(encoding="utf-8"))
+    gdef = yaml.safe_load(GRAPH_FILE.read_text(encoding="utf-8"))
+    if os.environ.get("GRAPH_MODE"):  # 動作確認用: GRAPH_MODE=mock で一時的にダミー動作
+        gdef.setdefault("settings", {})["mode"] = os.environ["GRAPH_MODE"]
+    return gdef
 
 
+def load_features():
+    return yaml.safe_load(FEATURES_FILE.read_text(encoding="utf-8"))["features"]
+
+
+def load_feature_status():
+    if FEATURE_STATUS_FILE.exists():
+        return json.loads(FEATURE_STATUS_FILE.read_text(encoding="utf-8"))
+    return {}
+
+
+def save_feature_status(st):
+    RUNS_DIR.mkdir(exist_ok=True)
+    FEATURE_STATUS_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def features_view():
+    """ビューア用: 各機能の定義＋状態（前提が未完成なら「待ち」）"""
+    st = load_feature_status()
+    out = []
+    for f in load_features():
+        s = st.get(f["id"], {})
+        status = s.get("status", TODO)
+        deps = f.get("depends_on", [])
+        if status == TODO and any(st.get(d, {}).get("status") != DONE for d in deps):
+            status = WAITING
+        out.append({"id": f["id"], "title": f.get("title", f["id"]), "depends_on": deps,
+                    "status": status, "cost": s.get("cost", 0.0),
+                    "attempts": s.get("attempts", 0), "runs": s.get("runs", 0),
+                    "finished": s.get("finished", "")})
+    return out
+
+
+# ---- 子グラフ（1機能を作る工程） ----
 def _target(name):
     return END if name == "END" else name
 
@@ -97,9 +156,76 @@ def build(gdef):
     return g.compile()
 
 
+# ---- 親グラフ（機能を順番に作る） ----
+PARENT_META = {
+    "pick": {"label": "次の機能を選ぶ", "kind": "auto"},
+    "build_feature": {"label": "機能を作る（工程を実行）", "kind": "claude"},
+}
+
+
+def _pick(state):
+    with _lock:
+        STATUS["parent_current"] = "pick"
+    st = load_feature_status()
+    done = lambda fid: st.get(fid, {}).get("status") == DONE  # noqa: E731
+    for f in load_features():
+        fid = f["id"]
+        if state.get("only") and fid != state["only"]:
+            continue
+        if fid in state.get("ran", []) or st.get(fid, {}).get("status") in (DONE, GAVE_UP):
+            continue
+        if all(done(d) for d in f.get("depends_on", [])):
+            return {"route": "次へ", "current": fid}
+    return {"route": "終了", "current": ""}
+
+
+def _make_build_feature(gdef):
+    child = build(gdef)
+    common = BRIEF_FILE.read_text(encoding="utf-8")
+
+    def build_feature(state):
+        fid = state["current"]
+        f = next(x for x in load_features() if x["id"] == fid)
+        with _lock:
+            st = load_feature_status()
+            st.setdefault(fid, {})["status"] = WORKING
+            save_feature_status(st)
+            STATUS.update(parent_current="build_feature", feature=fid, visits={}, taken=[])
+        _event("-", "feature", f"▶ 機能「{f.get('title', fid)}」の作成を開始")
+
+        brief = (f"{common}\n\n## 今回作る機能: {f.get('title', fid)}（id: {fid}）\n"
+                 f"{f.get('brief', '')}\n"
+                 "既存の機能を壊さないこと。この機能のテストは tests/" + fid + ".test.mjs に書くこと。")
+        final = child.invoke({"log": [], "attempts": 0, "cost": 0.0,
+                              "feature_id": fid, "brief": brief})
+
+        ok = final.get("route") == "合格"
+        with _lock:
+            st = load_feature_status()
+            s = st.setdefault(fid, {})
+            s.update(status=DONE if ok else GAVE_UP,
+                     cost=round(s.get("cost", 0.0) + final.get("cost", 0.0), 4),
+                     attempts=final.get("attempts", 0), runs=s.get("runs", 0) + 1,
+                     finished=time.strftime("%Y-%m-%d %H:%M:%S"))
+            save_feature_status(st)
+        _event("-", "feature", f"■ 機能「{f.get('title', fid)}」: {DONE if ok else GAVE_UP}")
+        return {"ran": [fid]}
+
+    return build_feature
+
+
+def build_project(gdef):
+    g = StateGraph(ProjectState)
+    g.add_node("pick", _pick)
+    g.add_node("build_feature", _make_build_feature(gdef))
+    g.add_edge(START, "pick")
+    g.add_conditional_edges("pick", lambda s: s["route"], {"次へ": "build_feature", "終了": END})
+    g.add_edge("build_feature", "pick")
+    return g.compile()
+
+
 # ---- 図（コンパイル済みグラフから生成） ----
-def to_mermaid(app, gdef):
-    meta = gdef["nodes"]
+def to_mermaid(app, meta):
     dg = app.get_graph()
     lines = ["flowchart TD"]
     for nid in dg.nodes:
@@ -113,8 +239,7 @@ def to_mermaid(app, gdef):
             lines.append(f"  class {nid} k_{m.get('kind', 'auto')}")
     for e in dg.edges:
         if e.conditional:
-            label = e.data or ""
-            lines.append(f"  {e.source} -. {label} .-> {e.target}")
+            lines.append(f"  {e.source} -. {e.data or ''} .-> {e.target}")
         else:
             lines.append(f"  {e.source} --> {e.target}")
     return "\n".join(lines)
@@ -122,37 +247,59 @@ def to_mermaid(app, gdef):
 
 def graph_info():
     gdef = load_def()
-    app = build(gdef)
-    return {"name": gdef.get("name", ""), "mermaid": to_mermaid(app, gdef),
-            "nodes": gdef["nodes"], "mode": gdef.get("settings", {}).get("mode", "mock")}
+    return {"name": gdef.get("name", ""),
+            "mermaid": to_mermaid(build(gdef), gdef["nodes"]),
+            "parent_mermaid": to_mermaid(build_project(gdef), PARENT_META),
+            "nodes": gdef["nodes"], "parent_nodes": PARENT_META,
+            "mode": gdef.get("settings", {}).get("mode", "mock")}
 
 
 # ---- 実行 ----
-def run():
+def run(only=None):
     gdef = load_def()
-    app = build(gdef)
-    _update(status="running", current=None, visits={}, events=[], taken=[], cost=0.0,
+    app = build_project(gdef)
+    _update(status="running", current=None, parent_current=None, feature=None,
+            visits={}, events=[], taken=[], cost=0.0,
             mode=gdef.get("settings", {}).get("mode", "mock"),
             started=time.strftime("%Y-%m-%d %H:%M:%S"))
     try:
-        final = app.invoke({"log": [], "attempts": 0, "cost": 0.0})
-        _update(status="done", current=None, result=final.get("log", []))
+        final = app.invoke({"only": only or "", "ran": []}, {"recursion_limit": 200})
+        _update(status="done", current=None, parent_current=None, ran=final.get("ran", []))
     except Exception as ex:  # noqa: BLE001
         _event(STATUS.get("current") or "-", "error", repr(ex))
         _update(status="error")
+        with _lock:  # 作成中のまま止まった機能は未着手に戻す
+            st = load_feature_status()
+            for s in st.values():
+                if s.get("status") == WORKING:
+                    s["status"] = TODO
+            save_feature_status(st)
     RUNS_DIR.mkdir(exist_ok=True)
     (RUNS_DIR / "last_run.json").write_text(
         json.dumps(status_snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def run_async():
+def run_async(only=None):
     if STATUS["status"] == "running":
         return False
-    threading.Thread(target=run, daemon=True).start()
+    threading.Thread(target=run, args=(only,), daemon=True).start()
+    return True
+
+
+def reset(fid=None):
+    """機能の状態を未着手に戻す（fid 省略時は全部）。作ったコードは消さない。"""
+    if STATUS["status"] == "running":
+        return False
+    with _lock:
+        st = load_feature_status()
+        if fid:
+            st.pop(fid, None)
+        else:
+            st = {}
+        save_feature_status(st)
     return True
 
 
 if __name__ == "__main__":
-    print(graph_info()["mermaid"])
     run()
-    print(json.dumps(status_snapshot()["result"], ensure_ascii=False, indent=2))
+    print(json.dumps(features_view(), ensure_ascii=False, indent=2))
