@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>よけゲー</title>
+<style>
+  body { margin: 0; background: #111; color: #eee; font-family: sans-serif; display: flex; justify-content: center; padding-top: 10px; }
+  canvas { background: #1b1f2a; border: 2px solid #445; max-height: 95vh; }
+</style>
+</head>
+<body>
+<canvas id="c" width="480" height="640"></canvas>
+<script type="module">
+import { createState, step, formatScore, WIDTH, HEIGHT } from './logic.js';
+
+const ctx = document.getElementById('c').getContext('2d');
+const keys = new Set();
+let state = createState();
+let best = 0;
+let last = performance.now();
+
+addEventListener('keydown', (e) => {
+  if (['ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+  keys.add(e.code);
+  if (e.code === 'Space' && state.gameOver) state = createState();
+});
+addEventListener('keyup', (e) => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+
+function frame(now) {
+  const dt = (now - last) / 1000;
+  last = now;
+  const left = keys.has('ArrowLeft') || keys.has('KeyA');
+  const right = keys.has('ArrowRight') || keys.has('KeyD');
+  state = step(state, (right ? 1 : 0) - (left ? 1 : 0), dt);
+  if (state.elapsed > best) best = state.elapsed;
+  draw();
+  requestAnimationFrame(frame);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, WIDTH, HEIGHT);
+  ctx.fillStyle = '#ff6b6b';
+  for (const o of state.obstacles) {
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const p = state.player;
+  ctx.fillStyle = state.gameOver ? '#888' : '#4dd0e1';
+  ctx.fillRect(p.x, p.y, p.w, p.h);
+  ctx.fillStyle = '#fff';
+  ctx.font = '20px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + formatScore(state.elapsed) + 's', 10, 28);
+  ctx.textAlign = 'right';
+  ctx.fillText('BEST ' + formatScore(best) + 's', WIDTH - 10, 28);
+  if (state.gameOver) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, WIDTH, HEIGHT);
+    ctx.fillStyle = '#fff';
+    ctx.textAlign = 'center';
+    ctx.font = '40px sans-serif';
+    ctx.fillText('GAME OVER', WIDTH / 2, HEIGHT / 2 - 10);
+    ctx.font = '20px sans-serif';
+    ctx.fillText('生存 ' + formatScore(state.elapsed) + ' 秒', WIDTH / 2, HEIGHT / 2 + 25);
+    ctx.fillText('スペースキーでリトライ', WIDTH / 2, HEIGHT / 2 + 55);
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

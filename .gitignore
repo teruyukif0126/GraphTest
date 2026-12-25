@@ -1,0 +1,10 @@
+# Python環境（requirements.txt から作り直せる）
+.venv/
+__pycache__/
+*.pyc
+
+# 実行ログ（実行のたびに上書きされる）
+runs/
+
+# 秘密情報
+.env

@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>グラフ実行ビューア</title>
+<style>
+  :root { --bg:#faf9f6; --card:#fff; --line:#e3e1da; --text:#2c2c2a; --muted:#6f6e69;
+          --accent:#d85a30; --ok:#1d9e75; --ng:#c0392b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Segoe UI","Yu Gothic UI",sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:12px; padding:12px 20px; border-bottom:1px solid var(--line); background:var(--card); }
+  header h1 { font-size:16px; font-weight:600; margin:0; }
+  .pill { font-size:12px; padding:3px 10px; border-radius:999px; background:#eee; color:var(--muted); }
+  .pill.running { background:#fdecdf; color:var(--accent); }
+  .pill.done { background:#e1f5ee; color:#085041; }
+  .pill.error { background:#fcebeb; color:var(--ng); }
+  button { margin-left:auto; font:inherit; font-size:13px; padding:6px 16px; border-radius:6px;
+           border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  main { display:grid; grid-template-columns: 1fr 340px; gap:16px; padding:16px 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .card h2 { font-size:13px; font-weight:600; color:var(--muted); margin:0 0 10px; }
+  #graph { display:flex; justify-content:center; min-height:420px; }
+  #graph svg { max-width:100%; height:auto; }
+  #log { list-style:none; margin:0; padding:0; font-size:12.5px; max-height:520px; overflow:auto; }
+  #log li { padding:6px 0; border-bottom:1px dashed var(--line); }
+  #log .t { color:var(--muted); margin-right:6px; font-variant-numeric:tabular-nums; }
+  #log li.progress { color:#534ab7; padding:2px 0 2px 14px; border-bottom:none; font-size:12px; }
+  .legend { display:flex; gap:14px; font-size:12px; color:var(--muted); margin-top:8px; }
+  .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }
+  #err { color:var(--ng); font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">グラフ実行ビューア</h1>
+  <span id="state" class="pill">待機中</span>
+  <span id="mode" class="pill"></span>
+  <span id="cost" class="pill" title="今回の実行でかかったClaudeの費用">$0.000</span>
+  <a id="play" class="pill" href="/game/" target="_blank" style="text-decoration:none">ゲームを開く</a>
+  <button id="run">実行</button>
+</header>
+<main>
+  <section class="card">
+    <h2>グラフ（graph.yaml → LangGraph から自動生成）</h2>
+    <div id="graph"></div>
+    <div id="err"></div>
+    <div class="legend">
+      <span><span class="sw" style="background:#f1efe8;border:1px solid #888780"></span>人</span>
+      <span><span class="sw" style="background:#eeedfe;border:1px solid #534ab7"></span>Claude</span>
+      <span><span class="sw" style="background:#e1f5ee;border:1px solid #0f6e56"></span>自動</span>
+      <span><span class="sw" style="background:#fdecdf;border:2px solid #d85a30"></span>実行中</span>
+      <span>×n = 通過回数</span>
+    </div>
+  </section>
+  <section class="card">
+    <h2>実行ログ</h2>
+    <ul id="log"><li style="color:var(--muted)">「実行」を押すと開始します</li></ul>
+  </section>
+</main>
+<script type="module">
+import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+mermaid.initialize({ startOnLoad:false, theme:"base", flowchart:{ curve:"basis" },
+  themeVariables:{ fontFamily:'"Segoe UI","Yu Gothic UI",sans-serif', fontSize:"15px", lineColor:"#888780" } });
+
+const CLASSDEFS = `
+  classDef k_human fill:#f1efe8,stroke:#888780,color:#2c2c2a
+  classDef k_claude fill:#eeedfe,stroke:#534ab7,color:#26215c
+  classDef k_auto fill:#e1f5ee,stroke:#0f6e56,color:#04342c
+  classDef active fill:#fdecdf,stroke:#d85a30,stroke-width:3px,color:#712b13`;
+const LABEL = { idle:"待機中", running:"実行中", done:"完了", error:"エラー" };
+
+let base = "", nodes = {}, lastKey = "", seq = 0;
+
+async function loadGraph() {
+  const r = await fetch("/api/graph"); const g = await r.json();
+  if (g.error) { document.getElementById("err").textContent = g.error; return; }
+  document.getElementById("err").textContent = "";
+  document.getElementById("title").textContent = g.name || "グラフ実行ビューア";
+  base = g.mermaid; nodes = g.nodes; lastKey = "";
+  document.getElementById("mode").textContent = g.mode === "claude" ? "Claudeモード" : "ダミーモード";
+}
+
+async function draw(st) {
+  let src = base;
+  for (const [id, n] of Object.entries(st.visits || {})) {
+    src = src.replace(`${id}["${nodes[id]?.label ?? id}"]`, `${id}["${nodes[id]?.label ?? id} ×${n}"]`);
+  }
+  src += CLASSDEFS;
+  if (st.current) src += `\n  class ${st.current} active`;
+  const key = src; if (key === lastKey) return; lastKey = key;
+  const { svg } = await mermaid.render("g" + (seq++), src);
+  document.getElementById("graph").innerHTML = svg;
+}
+
+function renderLog(st) {
+  const ul = document.getElementById("log");
+  const ev = (st.events || []).filter(e => e.phase !== "start");
+  if (!ev.length) return;
+  const esc = s => String(s).replace(/[&<>]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;" }[c]));
+  ul.innerHTML = ev.map(e => `<li class="${e.phase}"><span class="t">${e.t}</span>${e.phase === "error" ? "⚠ " : ""}${esc(e.msg || e.node)}</li>`).join("");
+  ul.scrollTop = ul.scrollHeight;
+}
+
+async function tick() {
+  try {
+    const st = await (await fetch("/api/status")).json();
+    const pill = document.getElementById("state");
+    pill.textContent = LABEL[st.status] || st.status; pill.className = "pill " + st.status;
+    document.getElementById("run").disabled = st.status === "running";
+    document.getElementById("cost").textContent = "$" + (st.cost || 0).toFixed(3);
+    await draw(st); renderLog(st);
+  } catch (e) { /* サーバー停止中 */ }
+}
+
+document.getElementById("run").onclick = async () => {
+  await loadGraph();  // 実行前に graph.yaml を読み直す
+  await fetch("/api/run", { method:"POST" });
+  tick();
+};
+
+await loadGraph();
+tick();
+setInterval(tick, 500);
+setInterval(async () => {  // graph.yaml の変更を拾う（待機中のみ）
+  const s = document.getElementById("state").textContent;
+  if (s !== "実行中") { const old = base; await loadGraph(); if (old !== base) tick(); }
+}, 3000);
+</script>
+</body>
+</html>
