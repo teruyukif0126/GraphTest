@@ -1,0 +1,38 @@
+# 機能一覧
+# 1つの機能ごとに、graph.yaml の工程（仕様化 → 実装 → テスト → レビュー）が1回実行されます。
+#
+#   id         : 機能の識別名（英数字）
+#   title      : 機能名
+#   brief      : その機能の企画（何を作るか）
+#   depends_on : 先に完成している必要がある機能の id
+#
+# brief.md はプロジェクト全体の企画として、すべての機能に共通で渡されます。
+# 完成した機能も含め、毎回すべてのテストが実行されます（既存機能を壊していないかの確認）。
+
+features:
+  - id: base
+    title: 基本のよけゲー
+    brief: |
+      brief.md の内容どおりの基本ゲーム。すでにあるなら不足分だけ補う。
+    depends_on: []
+
+  - id: highscore
+    title: ハイスコア保存
+    brief: |
+      ベストスコアを localStorage に保存し、ページを開き直しても残るようにする。
+      保存・読み込みのロジックは localStorage を引数で受け取る関数にして、テストできるようにする。
+    depends_on: [base]
+
+  - id: pause
+    title: 一時停止
+    brief: |
+      P キーで一時停止・再開できるようにする。一時停止中は障害物もスコアも止まり、
+      画面に「PAUSE」と表示する。
+    depends_on: [base]
+
+  - id: title_screen
+    title: タイトル画面
+    brief: |
+      起動時にタイトル画面（ゲーム名、ベストスコア、「スペースでスタート」）を表示する。
+      ゲームオーバー時は今回のスコアとベストスコアを表示する。
+    depends_on: [highscore, pause]

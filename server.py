@@ -31,7 +31,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as ex:  # noqa: BLE001
                 self._send(500, {"error": f"graph.yaml の読み込みに失敗: {ex}"})
         elif self.path == "/api/status":
-            self._send(200, engine.status_snapshot())
+            st = engine.status_snapshot()
+            try:
+                st["features"] = engine.features_view()
+            except Exception as ex:  # noqa: BLE001
+                st["features_error"] = f"features.yaml の読み込みに失敗: {ex}"
+            self._send(200, st)
         elif self.path.startswith("/game/"):
             name = self.path[len("/game/"):].split("?")[0] or "index.html"
             f = (GAME_DIR / name).resolve()
@@ -43,9 +48,15 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, {"error": "not found"})
 
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
     def do_POST(self):
-        if self.path == "/api/run":
-            self._send(200, {"started": engine.run_async()})
+        if self.path == "/api/run":      # {"only": "機能id"} で1機能だけ。省略で作れる機能を全部
+            self._send(200, {"started": engine.run_async(self._body().get("only"))})
+        elif self.path == "/api/reset":  # {"id": "機能id"} で1機能だけ。省略で全部
+            self._send(200, {"reset": engine.reset(self._body().get("id"))})
         else:
             self._send(404, {"error": "not found"})
 
