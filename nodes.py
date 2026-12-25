@@ -1,8 +1,8 @@
 """各ノード（工程）の中身。
 
-settings.mode が "claude" のとき、実装は Claude Agent SDK、テストは実際の node --test。
+settings.yaml の mode が "claude" のとき、Claude Agent SDK で作業し、テストは実際の node --test。
 "mock" のときはすべてダミー動作（お金がかからない）。
-graph.yaml にあってここに無いノードは generic() が動きます。
+子グラフ（graphs/*.yaml）にあって REGISTRY に無いノードは generic() が動きます。
 """
 import re
 import subprocess
@@ -66,6 +66,82 @@ def implement(state, cfg):
     else:
         prompt += "\n\n既存のファイルがあれば読んでから、足りない部分を作ってください。"
 
+    result = _run_claude(prompt, cfg, tools=SAFE_TOOLS, max_turns=cfg.get("max_turns", 30))
+    summary = result["text"].splitlines()[0][:80] if result["text"] else ""
+    status = "失敗" if result["error"] else "完了"
+    return {"cost": result["cost"],
+            "log": [f"実装: {n}回目 {status}（${result['cost']:.3f}） {summary}"]}
+
+
+READ_ONLY_TOOLS = ["Read", "Glob", "Grep"]
+
+
+def spec_claude(state, cfg):
+    """Claude が企画から仕様を書く。仕様レビューの指摘があれば反映して書き直す。"""
+    rounds = state.get("spec_rounds", 0)
+    feedback = state.get("spec_feedback", "")
+    if _mock(cfg):
+        _wait(cfg)
+        note = "（指摘を反映）" if feedback else ""
+        return {"spec": (state.get("brief") or "") + "\n\n" + CONVENTIONS,
+                "log": [f"仕様化: Claudeが仕様を作成{note}（ダミー）"]}
+
+    GAME_DIR.mkdir(exist_ok=True)
+    prompt = ("あなたはゲームの仕様担当です。下の企画を読み、実装担当がそのまま作業できる具体的な仕様を書いてください。"
+              "カレントディレクトリの既存コードを読んで、今の作りと矛盾しないようにしてください。"
+              "コードは書かないこと。最後のメッセージに仕様の全文だけを Markdown で出力すること。"
+              "仕様には『変更・追加するファイル』『画面と操作』『ロジックの関数（名前・引数・戻り値）』"
+              "『テストする内容』を必ず含めること。\n\n"
+              f"## 企画\n{state.get('brief', '')}\n\n{CONVENTIONS}")
+    if feedback:
+        prompt += (f"\n\n## 前回の仕様\n{state.get('spec', '')}\n\n"
+                   f"## レビューでの指摘（すべて反映すること）\n{feedback}")
+    r = _run_claude(prompt, cfg, tools=READ_ONLY_TOOLS, max_turns=15)
+    spec_text = r["text"] or state.get("spec", "")
+    note = f"{rounds + 1}回目（指摘を反映）" if feedback else "1回目"
+    return {"spec": spec_text + "\n\n" + CONVENTIONS, "cost": r["cost"],
+            "log": [f"仕様化: Claudeが仕様を作成 {note}（${r['cost']:.3f}）"]}
+
+
+def review_spec(state, cfg):
+    """Claude が仕様をレビューし、OK / NG（指摘つき）を返す。NG が続いたら断念。"""
+    rounds = state.get("spec_rounds", 0) + 1
+    max_rounds = cfg.get("max_spec_rounds", 3)
+
+    if _mock(cfg):
+        _wait(cfg)
+        ok = rounds > cfg.get("mock_spec_ng_times", 0)
+        verdict, comments, cost = ("OK", "", 0.0) if ok else ("NG", "（ダミーの指摘）操作説明が不足", 0.0)
+    else:
+        prompt = ("あなたは厳しめのレビュー担当です。下の仕様が、企画を満たし、実装担当が迷わず作業でき、"
+                  "テストで確認できる内容になっているかをレビューしてください。必要ならカレントディレクトリの既存コードを読んでください。\n"
+                  "最後のメッセージの1行目は必ず『判定: OK』か『判定: NG』のどちらかにしてください。"
+                  "NG の場合は2行目以降に、直すべき点を箇条書きで具体的に書いてください。"
+                  "細かい好みの問題だけなら OK にしてください。\n\n"
+                  f"## 企画\n{state.get('brief', '')}\n\n## 仕様\n{state.get('spec', '')}")
+        r = _run_claude(prompt, cfg, tools=READ_ONLY_TOOLS, max_turns=10)
+        cost = r["cost"]
+        m = re.search(r"判定[:：]\s*(OK|NG)", r["text"], re.I)
+        verdict = m.group(1).upper() if m else "NG"
+        comments = r["text"].split("\n", 1)[1].strip() if "\n" in r["text"] else ""
+        if not m:
+            comments = "（判定行が読み取れなかったため NG 扱い）\n" + r["text"]
+
+    if verdict == "OK":
+        route, msg = "OK", "OK"
+    elif rounds >= max_rounds:
+        route, msg = "断念", f"{rounds}回NGが続いたので打ち切り"
+    else:
+        route, msg = "NG", "NG → 仕様化に戻す"
+    first = comments.splitlines()[0][:60] if comments else ""
+    return {"spec_rounds": rounds, "route": route, "spec_feedback": comments if verdict == "NG" else "",
+            "cost": cost,
+            "log": [f"仕様レビュー: {rounds}回目 {msg}" + (f"（${cost:.3f}）" if cost else "")
+                    + (f" 指摘: {first}" if verdict == "NG" and first else "")]}
+
+
+def _run_claude(prompt, cfg, tools, max_turns):
+    """Claude Agent SDK を呼び、最後のテキスト・費用・エラー有無を返す。進捗は cfg['emit'] へ。"""
     emit = cfg["emit"]
     result = {"cost": 0.0, "text": "", "error": False}
 
@@ -73,11 +149,11 @@ def implement(state, cfg):
         opts = ClaudeAgentOptions(
             cwd=str(GAME_DIR),
             model=cfg.get("model", "claude-sonnet-5-5"),
-            tools=SAFE_TOOLS,          # Claude が使えるツールをこれだけに限定
-            allowed_tools=SAFE_TOOLS,  # これらは確認なしで使ってよい
+            tools=tools,               # Claude が使えるツールをこれだけに限定
+            allowed_tools=tools,       # これらは確認なしで使ってよい
             disallowed_tools=["Bash", "WebFetch", "WebSearch"],  # 念のため明示的に禁止
             permission_mode="acceptEdits",
-            max_turns=cfg.get("max_turns", 30),
+            max_turns=max_turns,
             max_budget_usd=cfg.get("max_budget_usd", 1.0),
         )
         names = {}  # tool_use_id -> ツール名
@@ -95,17 +171,14 @@ def implement(state, cfg):
                     if isinstance(b, ToolResultBlock) and b.is_error:
                         name = names.get(b.tool_use_id, "?")
                         detail = str(b.content)[:80].replace("\n", " ")
-                        kind = "拒否" if name not in SAFE_TOOLS else "エラー"
+                        kind = "拒否" if name not in tools else "エラー"
                         emit(f"⛔ {name} は{kind}されました: {detail}")
             elif isinstance(m, ResultMessage):
                 result["cost"] = m.total_cost_usd or 0.0
                 result["error"] = m.is_error
 
     anyio.run(go)
-    summary = result["text"].splitlines()[0][:80] if result["text"] else ""
-    status = "失敗" if result["error"] else "完了"
-    return {"cost": result["cost"],
-            "log": [f"実装: {n}回目 {status}（${result['cost']:.3f}） {summary}"]}
+    return result
 
 
 def test(state, cfg):
@@ -152,5 +225,6 @@ def generic(name, label):
     return run
 
 
-REGISTRY = {"plan": plan, "spec": spec, "implement": implement,
-            "test": test, "review": review}
+# 子グラフの YAML で use: に書ける処理の一覧（use 省略時はノード名で探す）
+REGISTRY = {"plan": plan, "spec": spec, "spec_claude": spec_claude, "review_spec": review_spec,
+            "implement": implement, "test": test, "review": review}

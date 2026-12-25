@@ -27,9 +27,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, VIEWER.read_bytes(), "text/html; charset=utf-8")
         elif self.path == "/api/graph":
             try:
-                self._send(200, engine.graph_info())  # 毎回 graph.yaml を読み直す
+                self._send(200, engine.graph_info())  # 毎回 settings.yaml と graphs/*.yaml を読み直す
             except Exception as ex:  # noqa: BLE001
-                self._send(500, {"error": f"graph.yaml の読み込みに失敗: {ex}"})
+                self._send(500, {"error": f"設定（settings.yaml / graphs/）の読み込みに失敗: {ex}"})
         elif self.path == "/api/status":
             st = engine.status_snapshot()
             try:

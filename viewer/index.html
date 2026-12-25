@@ -29,7 +29,10 @@
   #graph { min-height:420px; }
   #feats { display:flex; flex-direction:column; gap:8px; }
   .feat { border:1px solid var(--line); border-radius:8px; padding:9px 10px; }
+  .feat { cursor:pointer; }
   .feat.now { border:2px solid var(--accent); padding:8px 9px; background:#fffaf6; }
+  .feat.sel { border:2px solid #534ab7; padding:8px 9px; background:#f7f6fe; }
+  .feat .gname { color:#534ab7; }
   .feat .top { display:flex; align-items:center; gap:6px; }
   .feat .name { font-size:13.5px; font-weight:600; }
   .feat .badge { margin-left:auto; font-size:11.5px; padding:1px 8px; border-radius:999px; }
@@ -73,7 +76,7 @@
     </section>
   </div>
   <section class="card">
-    <h2 id="gtitle">1機能を作る工程（子グラフ：graph.yaml）</h2>
+    <h2 id="gtitle">1機能を作る工程（子グラフ）</h2>
     <div id="graph" class="graph"></div>
     <div id="err" class="err"></div>
     <div class="legend">
@@ -103,10 +106,11 @@ const LABEL = { idle:"待機中", running:"実行中", done:"完了", error:"エ
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
 
 let G = null, seq = 0, last = { child:"", parent:"", feats:"" }, running = false;
+let selected = null;  // 待機中に図で見る機能（カードをクリックで選択）
 
 async function loadGraph() {
   const g = await (await fetch("/api/graph")).json();
-  document.getElementById("err").textContent = g.error || "";
+  document.getElementById("err").textContent = g.error || Object.values(g.graph_errors || {}).join(" / ");
   if (g.error) return;
   G = g; last.child = last.parent = "";
   document.getElementById("title").textContent = g.name || "グラフ実行ビューア";
@@ -120,13 +124,30 @@ async function render(elId, src, key) {
   document.getElementById(elId).innerHTML = svg;
 }
 
+// 図に出す子グラフ: 実行中ならその機能の子グラフ、待機中は選択した機能の子グラフ
+function shownGraph(st) {
+  const feats = st.features || [];
+  const fid = st.status === "running" ? st.feature : selected;
+  const f = feats.find(x => x.id === fid);
+  const name = st.status === "running" && st.graph ? st.graph : (f?.graph || G.default_graph);
+  return { name, g: G.graphs[name], f };
+}
+
 async function drawChild(st) {
-  let src = G.mermaid;
-  for (const [id, n] of Object.entries(st.visits || {})) {
-    const label = G.nodes[id]?.label ?? id;
-    src = src.replace(`${id}["${label}"]`, `${id}["${label} ×${n}"]`);
+  const { name, g, f } = shownGraph(st);
+  const label = g?.label || name;
+  const who = f ? ` ― ${st.status === "running" ? "いま" : "選択中"}: ${f.title}` : "";
+  document.getElementById("gtitle").textContent = `1機能を作る工程（子グラフ: ${label}）${who}`;
+  if (!g) { document.getElementById("graph").innerHTML = `<p class="err">子グラフ graphs/${esc(name)}.yaml がありません</p>`; last.child = ""; return; }
+  let src = g.mermaid;
+  const showVisits = st.status === "running" || (f && f.id === st.feature);
+  if (showVisits) {
+    for (const [id, n] of Object.entries(st.visits || {})) {
+      const nl = g.nodes[id]?.label ?? id;
+      src = src.replace(`${id}["${nl}"]`, `${id}["${nl} ×${n}"]`);
+    }
+    if (st.status === "running" && st.current) src += `\n  class ${st.current} active`;
   }
-  if (st.current) src += `\n  class ${st.current} active`;
   await render("graph", src, "child");
 }
 
@@ -140,21 +161,22 @@ function drawFeatures(st) {
   document.getElementById("ferr").textContent = st.features_error || "";
   const feats = st.features || [];
   const now = st.status === "running" ? st.feature : null;
-  const key = JSON.stringify([feats, now, running]);
+  const key = JSON.stringify([feats, now, running, selected]);
   if (key === last.feats) return; last.feats = key;
   const title = Object.fromEntries(feats.map(f => [f.id, f.title]));
+  const glabel = n => G?.graphs?.[n]?.label || n;
   document.getElementById("feats").innerHTML = feats.map(f => `
-    <div class="feat ${f.id === now ? "now" : ""}">
+    <div class="feat ${f.id === now ? "now" : ""} ${!now && f.id === selected ? "sel" : ""}" data-select="${esc(f.id)}" title="クリックでこの機能の子グラフを表示">
       <div class="top"><span class="name">${esc(f.title)}</span><span class="badge b-${f.status}">${f.status}</span></div>
       <div class="meta">${esc(f.id)}${f.depends_on.length ? " ・ 前提: " + f.depends_on.map(d => esc(title[d] || d)).join("、") : ""}</div>
-      <div class="meta">${f.runs ? `テスト${f.attempts}回 ・ $${f.cost.toFixed(3)}${f.finished ? " ・ " + esc(f.finished.slice(5, 16)) : ""}` : "まだ実行していません"}</div>
+      <div class="meta">子グラフ: <span class="gname">${esc(glabel(f.graph))}</span></div>
+      <div class="meta">${f.runs ? `${f.spec_rounds ? `仕様レビュー${f.spec_rounds}回 ・ ` : ""}テスト${f.attempts}回 ・ $${f.cost.toFixed(3)}${f.finished ? " ・ " + esc(f.finished.slice(5, 16)) : ""}` : "まだ実行していません"}</div>
       <div class="ops">
         <button class="mini" data-run="${esc(f.id)}" ${running || f.status === "待ち" || f.status === "完了" ? "disabled" : ""}
           title="${f.status === "完了" ? "完了済みです。作り直すには先にリセット" : "この機能だけ作る"}">実行</button>
         <button class="mini sub" data-reset="${esc(f.id)}" ${running || !f.runs ? "disabled" : ""}>リセット</button>
       </div>
     </div>`).join("");
-  if (now) document.getElementById("gtitle").textContent = `1機能を作る工程 ― いま: ${title[now] || now}`;
 }
 
 function renderLog(st) {
@@ -190,7 +212,13 @@ document.getElementById("resetAll").onclick = async () => {
   await post("/api/reset"); tick();
 };
 document.getElementById("feats").onclick = async (ev) => {
-  const b = ev.target.closest("button"); if (!b || b.disabled) return;
+  const b = ev.target.closest("button");
+  if (!b) {  // カードのクリック: 子グラフの表示を切り替える
+    const card = ev.target.closest("[data-select]");
+    if (card) { selected = selected === card.dataset.select ? null : card.dataset.select; tick(); }
+    return;
+  }
+  if (b.disabled) return;
   if (b.dataset.run) { await loadGraph(); await post("/api/run", { only: b.dataset.run }); }
   if (b.dataset.reset) { await post("/api/reset", { id: b.dataset.reset }); }
   tick();
@@ -199,7 +227,11 @@ document.getElementById("feats").onclick = async (ev) => {
 await loadGraph();
 tick();
 setInterval(tick, 500);
-setInterval(async () => { if (!running) { const old = G?.mermaid; await loadGraph(); if (old !== G?.mermaid) tick(); } }, 3000);
+setInterval(async () => {  // graphs/*.yaml の変更を拾う（待機中のみ）
+  if (running) return;
+  const old = JSON.stringify(G?.graphs); await loadGraph();
+  if (old !== JSON.stringify(G?.graphs)) tick();
+}, 3000);
 </script>
 </body>
 </html>

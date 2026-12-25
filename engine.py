@@ -1,7 +1,7 @@
-"""機能一覧（features.yaml）と工程（graph.yaml）から LangGraph を組み立てて実行する。
+"""機能一覧（features.yaml）と工程（graphs/*.yaml）から LangGraph を組み立てて実行する。
 
 親グラフ: 次に作れる機能を選ぶ → その機能について子グラフを実行 → また選ぶ …
-子グラフ: graph.yaml の工程（仕様化 → 実装 → テスト → レビュー）
+子グラフ: 機能ごとに features.yaml の graph: で選んだ graphs/<名前>.yaml（省略時は standard）
 """
 import json
 import operator
@@ -17,7 +17,9 @@ from langgraph.graph import END, START, StateGraph
 import nodes as node_impl
 
 ROOT = Path(__file__).parent
-GRAPH_FILE = ROOT / "graph.yaml"
+GRAPHS_DIR = ROOT / "graphs"
+SETTINGS_FILE = ROOT / "settings.yaml"
+DEFAULT_GRAPH = "standard"
 FEATURES_FILE = ROOT / "features.yaml"
 BRIEF_FILE = ROOT / "brief.md"
 RUNS_DIR = ROOT / "runs"
@@ -35,6 +37,8 @@ class State(TypedDict, total=False):
     feature_id: str
     brief: str
     spec: str
+    spec_feedback: str    # 仕様レビューの指摘（NGのとき）
+    spec_rounds: int      # 仕様レビューの回数
     test_output: str
     cost: Annotated[float, operator.add]
 
@@ -50,7 +54,7 @@ class ProjectState(TypedDict, total=False):
 # ---- 実行状況（ビューアが読む） ----
 _lock = threading.Lock()
 STATUS = {"status": "idle", "current": None, "parent_current": None, "feature": None,
-          "visits": {}, "events": [], "taken": [], "cost": 0.0}
+          "graph": None, "visits": {}, "events": [], "taken": [], "cost": 0.0}
 
 
 def _update(**kw):
@@ -70,11 +74,22 @@ def status_snapshot():
 
 
 # ---- 定義と機能の状態の読み書き ----
-def load_def():
-    gdef = yaml.safe_load(GRAPH_FILE.read_text(encoding="utf-8"))
+def load_settings():
+    cfg = yaml.safe_load(SETTINGS_FILE.read_text(encoding="utf-8")) or {}
     if os.environ.get("GRAPH_MODE"):  # 動作確認用: GRAPH_MODE=mock で一時的にダミー動作
-        gdef.setdefault("settings", {})["mode"] = os.environ["GRAPH_MODE"]
-    return gdef
+        cfg["mode"] = os.environ["GRAPH_MODE"]
+    return cfg
+
+
+def list_graphs():
+    return sorted(p.stem for p in GRAPHS_DIR.glob("*.yaml"))
+
+
+def load_graph(name):
+    path = GRAPHS_DIR / f"{name}.yaml"
+    if not path.exists():
+        raise ValueError(f"子グラフ graphs/{name}.yaml がありません（ある子グラフ: {', '.join(list_graphs())}）")
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
 def load_features():
@@ -103,8 +118,10 @@ def features_view():
         if status == TODO and any(st.get(d, {}).get("status") != DONE for d in deps):
             status = WAITING
         out.append({"id": f["id"], "title": f.get("title", f["id"]), "depends_on": deps,
+                    "graph": f.get("graph", DEFAULT_GRAPH),
                     "status": status, "cost": s.get("cost", 0.0),
-                    "attempts": s.get("attempts", 0), "runs": s.get("runs", 0),
+                    "attempts": s.get("attempts", 0), "spec_rounds": s.get("spec_rounds", 0),
+                    "runs": s.get("runs", 0),
                     "finished": s.get("finished", "")})
     return out
 
@@ -114,12 +131,12 @@ def _target(name):
     return END if name == "END" else name
 
 
-def build(gdef):
-    cfg = gdef.get("settings", {})
+def build(gdef, cfg):
     g = StateGraph(State)
 
     for nid, meta in gdef["nodes"].items():
-        fn = node_impl.REGISTRY.get(nid) or node_impl.generic(nid, meta.get("label", nid))
+        impl = meta.get("use", nid)  # use: で別名の処理を使い回せる
+        fn = node_impl.REGISTRY.get(impl) or node_impl.generic(nid, meta.get("label", nid))
 
         def wrapped(state, _fn=fn, _id=nid):
             with _lock:
@@ -179,19 +196,24 @@ def _pick(state):
     return {"route": "終了", "current": ""}
 
 
-def _make_build_feature(gdef):
-    child = build(gdef)
+def _make_build_feature(cfg):
     common = BRIEF_FILE.read_text(encoding="utf-8")
+    children = {}  # 子グラフ名 -> コンパイル済みグラフ（同じ実行内で使い回す）
 
     def build_feature(state):
         fid = state["current"]
         f = next(x for x in load_features() if x["id"] == fid)
+        gname = f.get("graph", DEFAULT_GRAPH)
+        if gname not in children:
+            children[gname] = build(load_graph(gname), cfg)
+        child = children[gname]
         with _lock:
             st = load_feature_status()
             st.setdefault(fid, {})["status"] = WORKING
             save_feature_status(st)
-            STATUS.update(parent_current="build_feature", feature=fid, visits={}, taken=[])
-        _event("-", "feature", f"▶ 機能「{f.get('title', fid)}」の作成を開始")
+            STATUS.update(parent_current="build_feature", feature=fid, graph=gname,
+                          visits={}, taken=[])
+        _event("-", "feature", f"▶ 機能「{f.get('title', fid)}」の作成を開始（子グラフ: {gname}）")
 
         brief = (f"{common}\n\n## 今回作る機能: {f.get('title', fid)}（id: {fid}）\n"
                  f"{f.get('brief', '')}\n"
@@ -205,7 +227,8 @@ def _make_build_feature(gdef):
             s = st.setdefault(fid, {})
             s.update(status=DONE if ok else GAVE_UP,
                      cost=round(s.get("cost", 0.0) + final.get("cost", 0.0), 4),
-                     attempts=final.get("attempts", 0), runs=s.get("runs", 0) + 1,
+                     attempts=final.get("attempts", 0), spec_rounds=final.get("spec_rounds", 0),
+                     graph=gname, runs=s.get("runs", 0) + 1,
                      finished=time.strftime("%Y-%m-%d %H:%M:%S"))
             save_feature_status(st)
         _event("-", "feature", f"■ 機能「{f.get('title', fid)}」: {DONE if ok else GAVE_UP}")
@@ -214,10 +237,10 @@ def _make_build_feature(gdef):
     return build_feature
 
 
-def build_project(gdef):
+def build_project(cfg):
     g = StateGraph(ProjectState)
     g.add_node("pick", _pick)
-    g.add_node("build_feature", _make_build_feature(gdef))
+    g.add_node("build_feature", _make_build_feature(cfg))
     g.add_edge(START, "pick")
     g.add_conditional_edges("pick", lambda s: s["route"], {"次へ": "build_feature", "終了": END})
     g.add_edge("build_feature", "pick")
@@ -246,21 +269,27 @@ def to_mermaid(app, meta):
 
 
 def graph_info():
-    gdef = load_def()
-    return {"name": gdef.get("name", ""),
-            "mermaid": to_mermaid(build(gdef), gdef["nodes"]),
-            "parent_mermaid": to_mermaid(build_project(gdef), PARENT_META),
-            "nodes": gdef["nodes"], "parent_nodes": PARENT_META,
-            "mode": gdef.get("settings", {}).get("mode", "mock")}
+    cfg = load_settings()
+    graphs, errors = {}, {}
+    for name in list_graphs():
+        try:
+            gdef = load_graph(name)
+            graphs[name] = {"label": gdef.get("label", name), "nodes": gdef["nodes"],
+                            "mermaid": to_mermaid(build(gdef, cfg), gdef["nodes"])}
+        except Exception as ex:  # noqa: BLE001  1つ壊れていても他は表示する
+            errors[name] = f"graphs/{name}.yaml の読み込みに失敗: {ex}"
+    return {"name": cfg.get("name", ""), "default_graph": DEFAULT_GRAPH,
+            "graphs": graphs, "graph_errors": errors,
+            "parent_mermaid": to_mermaid(build_project(cfg), PARENT_META),
+            "parent_nodes": PARENT_META, "mode": cfg.get("mode", "mock")}
 
 
 # ---- 実行 ----
 def run(only=None):
-    gdef = load_def()
-    app = build_project(gdef)
-    _update(status="running", current=None, parent_current=None, feature=None,
-            visits={}, events=[], taken=[], cost=0.0,
-            mode=gdef.get("settings", {}).get("mode", "mock"),
+    cfg = load_settings()
+    app = build_project(cfg)
+    _update(status="running", current=None, parent_current=None, feature=None, graph=None,
+            visits={}, events=[], taken=[], cost=0.0, mode=cfg.get("mode", "mock"),
             started=time.strftime("%Y-%m-%d %H:%M:%S"))
     try:
         final = app.invoke({"only": only or "", "ran": []}, {"recursion_limit": 200})

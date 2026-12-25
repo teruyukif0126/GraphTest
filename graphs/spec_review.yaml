@@ -1,0 +1,26 @@
+# 子グラフ: 仕様レビュー付き
+# 実装の前に、Claude が書いた仕様を別の Claude がレビューする。
+# NG なら指摘を添えて仕様化に戻し、OK なら実装へ進む。
+
+label: 仕様レビュー付き
+start: spec
+
+nodes:
+  spec:        { label: 仕様化,       kind: claude, use: spec_claude, desc: Claudeが仕様を書く（指摘があれば反映） }
+  spec_review: { label: 仕様レビュー, kind: claude, use: review_spec, desc: 仕様をレビューしてOK/NG }
+  implement:   { label: 実装,         kind: claude, desc: 仕様に従ってコードを書く }
+  test:        { label: テスト,       kind: auto,   desc: 自動テストを実行 }
+
+edges:
+  - spec -> spec_review
+  - from: spec_review
+    when:
+      OK: implement
+      NG: spec
+      断念: END
+  - implement -> test
+  - from: test
+    when:
+      合格: END
+      不合格: implement
+      断念: END

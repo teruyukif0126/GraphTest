@@ -1,0 +1,33 @@
+# 子グラフ: 標準の工程
+# 機能ごとに features.yaml の graph: で子グラフを選べます（省略時はこの standard）。
+#
+# nodes : 工程（ノード）
+#   label : 図に出す名前
+#   kind  : human = 人 / claude = Claude / auto = プログラムで自動処理（図の色分け）
+#   use   : 中身として使う処理の名前（nodes.py の REGISTRY）。省略時はノード名と同じ
+# edges : 矢印
+#   "A -> B"     … A の次は必ず B
+#   from + when  … 結果によって行き先を変える（条件分岐）
+#   END          … 終了
+# 全体の設定（モード、費用上限など）は settings.yaml にあります。
+
+label: 標準
+start: plan
+
+nodes:
+  plan:      { label: 企画,     kind: human,  desc: 方向性を人が承認 }
+  spec:      { label: 仕様化,   kind: auto,   desc: 企画から仕様を作る（テンプレート） }
+  implement: { label: 実装,     kind: claude, desc: 仕様に従ってコードを書く }
+  test:      { label: テスト,   kind: auto,   desc: 自動テストを実行 }
+  review:    { label: レビュー, kind: claude, desc: 品質を確認 }
+
+edges:
+  - plan -> spec
+  - spec -> implement
+  - implement -> test
+  - from: test
+    when:
+      合格: review
+      不合格: implement
+      断念: END
+  - review -> END

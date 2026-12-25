@@ -1,0 +1,15 @@
+# 全体の設定（すべての子グラフ・機能に共通）
+
+name: ゲーム開発フロー
+
+mode: claude          # claude = Claudeが作業し、テストを本当に実行 / mock = すべてダミー（無料）
+model: claude-sonnet-5-5
+max_turns: 30         # 実装1回あたりのClaudeの最大ステップ数
+max_budget_usd: 1.0   # Claude呼び出し1回あたりの費用上限（ドル）
+max_retries: 3        # テストにこの回数落ちたら「断念」
+max_spec_rounds: 3    # 仕様レビューでこの回数NGが続いたら「断念」
+
+# ダミー（mock）モード用
+mock_fail_times: 2    # テストを何回わざと落とすか
+mock_spec_ng_times: 1 # 仕様レビューを何回わざとNGにするか
+step_seconds: 1.2     # 1工程の所要時間（見やすくするため）
